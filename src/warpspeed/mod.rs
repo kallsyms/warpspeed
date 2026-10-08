@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use appbox::applevisor as av;
 use appbox::guest::{
-    forward_syscall, Decision, GuestEnd, GuestFault, Memory, Outcome,
-    Preemption, Registers, Returned, Syscall, ThreadCx, ThreadId, ThreadSwitch, ThreadingModel,
+    forward_syscall, Decision, GuestEnd, GuestFault, Memory, Outcome, Preemption, Registers,
+    Returned, SignalCause, SignalDelivery, Syscall, ThreadCx, ThreadId, ThreadSwitch,
+    ThreadingModel, SIGNAL_FRAME_SIZE,
 };
 use appbox::syscalls;
 
@@ -494,8 +495,9 @@ impl Warpspeed {
             || num == syscalls::SYS_close_nocancel
             || num == syscalls::SYS_dup
             || num == syscalls::SYS_dup2
-            // and socket is needed so the fd table stays in sync
+            // and socket and pipe are needed so the fd table stays in sync
             || num == syscalls::SYS_socket
+            || num == syscalls::SYS_pipe
         {
             return true;
         }
@@ -651,7 +653,23 @@ impl Warpspeed {
             Outcome::Switched(switch) => {
                 return self.record_switch(t, elr, num, &args, tid, before_pages, *switch);
             }
-            Outcome::Resumed | Outcome::ThreadExited | Outcome::Ended(GuestEnd::Crashed { .. }) => {
+            Outcome::Resumed => {
+                // Left elsewhere than where it returns to (sigreturn, or interrupted by a
+                // signal and to be made again).
+                let registers = t.registers()?;
+                self.trace.events.push(recordable::LogEvent {
+                    pc: elr,
+                    register_state: args.to_vec(),
+                    tid,
+                    event: Some(recordable::log_event::Event::Resumed(recordable::Resumed {
+                        syscall_number: num,
+                        registers: Some(registers_to_proto(&registers)),
+                    })),
+                });
+                self.state.event_idx += 1;
+                return Ok(());
+            }
+            Outcome::ThreadExited | Outcome::Ended(GuestEnd::Crashed { .. }) => {
                 return Ok(());
             }
         };
@@ -892,21 +910,32 @@ impl Warpspeed {
         Ok(())
     }
 
-    /// The current thread's next preemption, if replay's next event is one: how many guest
-    /// instructions after the previous event (as counted when recording), and where.
+    /// Where the current thread is next interrupted, if replay's next event is a preemption or
+    /// a signal sent to it: how many guest instructions after the previous event (as counted when
+    /// recording), and where.
     pub fn next_preemption(&self) -> Option<(u64, Registers)> {
         let event = self.trace.events.get(self.state.event_idx)?;
-        let Some(recordable::log_event::Event::Preemption(preemption)) = &event.event else {
-            return None;
+        let (instructions, registers) = match &event.event {
+            Some(recordable::log_event::Event::Preemption(preemption)) => {
+                (preemption.instructions, preemption.registers.as_ref()?)
+            }
+            Some(recordable::log_event::Event::Signal(signal)) if !signal.fault => {
+                (signal.instructions, signal.interrupted.as_ref()?)
+            }
+            _ => return None,
         };
-        let registers = registers_from_proto(preemption.registers.as_ref()?).ok()?;
-        (event.tid == self.state.current_tid).then_some((preemption.instructions, registers))
+        let registers = registers_from_proto(registers).ok()?;
+        (event.tid == self.state.current_tid).then_some((instructions, registers))
     }
 
-    /// Replays the next event, a preemption, once the guest is where it was preempted: the
-    /// switch to the next thread.
+    /// Replays the next event, a preemption or a signal, once the guest is where it was
+    /// interrupted: the switch to the next thread, or the signal's delivery.
     pub fn apply_preemption(&mut self, t: &mut ThreadCx) -> Result<()> {
         let event = self.trace.events[self.state.event_idx].clone();
+        if let Some(recordable::log_event::Event::Signal(signal)) = &event.event {
+            self.apply_signal(t, signal)?;
+            return self.apply_signals_here(t);
+        }
         let Some(recordable::log_event::Event::Preemption(preemption)) = event.event else {
             anyhow::bail!("replay {}: not a preemption", self.state.event_idx);
         };
@@ -918,7 +947,97 @@ impl Warpspeed {
         self.state.event_idx += 1;
         self.replay_switch_in(t)?;
         self.state.last_event_instructions = t.guest_instructions();
+        self.apply_signals_here(t)
+    }
+
+    /// Records a signal delivered to the thread on the vCPU, which is now at the start of its
+    /// handler (see `recordable::Signal`).
+    pub fn record_signal(&mut self, t: &mut ThreadCx, delivery: &SignalDelivery) -> Result<()> {
+        let registers = t.registers()?;
+        // The frame is at the stack pointer the handler starts with.
+        let mut frame = vec![0; SIGNAL_FRAME_SIZE as usize];
+        t.memory().read(registers.sp, &mut frame)?;
+        let instructions = t.guest_instructions() - self.state.last_event_instructions;
+        debug!(
+            "{}: signal {} ({:?}) delivered to thread {}",
+            self.state.event_idx,
+            delivery.signal,
+            delivery.cause,
+            t.thread()
+        );
+        self.trace.events.push(recordable::LogEvent {
+            pc: delivery.interrupted.pc,
+            register_state: vec![],
+            tid: t.thread(),
+            event: Some(recordable::log_event::Event::Signal(recordable::Signal {
+                signal: delivery.signal,
+                instructions,
+                interrupted: Some(registers_to_proto(&delivery.interrupted)),
+                registers: Some(registers_to_proto(&registers)),
+                memory: vec![side_effects::Memory {
+                    address: registers.sp,
+                    value: frame,
+                }],
+                fault: delivery.cause == SignalCause::Fault,
+            })),
+        });
+        self.state.event_idx += 1;
+        self.state.last_event_instructions = t.guest_instructions();
         Ok(())
+    }
+
+    /// The next event, if it's a signal delivered to the current thread.
+    fn next_signal(&self) -> Option<recordable::Signal> {
+        let event = self.trace.events.get(self.state.event_idx)?;
+        let Some(recordable::log_event::Event::Signal(signal)) = &event.event else {
+            return None;
+        };
+        (event.tid == self.state.current_tid).then(|| signal.clone())
+    }
+
+    /// Replays a signal's delivery (the next event): the thread's where it was interrupted, and
+    /// goes where delivering it put it.
+    fn apply_signal(&mut self, t: &mut ThreadCx, signal: &recordable::Signal) -> Result<()> {
+        trace!("Replay {}: signal {}", self.state.event_idx, signal.signal);
+        let registers = registers_from_proto(
+            signal.registers.as_ref().context("signal without registers")?,
+        )?;
+        self.event_writes.clear();
+        self.apply_memory(t, &signal.memory)?;
+        t.set_registers(&registers)?;
+        self.state.event_idx += 1;
+        self.state.last_event_instructions = t.guest_instructions();
+        Ok(())
+    }
+
+    /// Replays the signals (sent to it, not its faults') delivered to the current thread right
+    /// where it is, e.g. as a syscall interrupted by one returned.
+    pub fn apply_signals_here(&mut self, t: &mut ThreadCx) -> Result<()> {
+        while let Some(signal) = self.next_signal() {
+            let here = signal.instructions == 0 && !signal.fault && {
+                let interrupted = registers_from_proto(
+                    signal.interrupted.as_ref().context("signal without registers")?,
+                )?;
+                let now = t.registers()?;
+                now.pc == interrupted.pc && now.sp == interrupted.sp && now.x == interrupted.x
+            };
+            if !here {
+                return Ok(());
+            }
+            self.apply_signal(t, &signal)?;
+        }
+        Ok(())
+    }
+
+    /// Replays the guest's fault, if the next event is its signal being delivered to its handler.
+    /// Returns whether it was.
+    pub fn replay_fault(&mut self, t: &mut ThreadCx) -> Result<bool> {
+        let Some(signal) = self.next_signal().filter(|signal| signal.fault) else {
+            return Ok(false);
+        };
+        self.apply_signal(t, &signal)?;
+        self.apply_signals_here(t)?;
+        Ok(true)
     }
 
     /// Where replay is (see [`ReplayState`]).
@@ -1022,6 +1141,22 @@ impl Warpspeed {
             Some(recordable::log_event::Event::Exec(_)) => {
                 self.state.event_idx += 1;
                 return Ok(Decision::Default);
+            }
+            Some(recordable::log_event::Event::Resumed(resumed)) => {
+                anyhow::ensure!(
+                    num == resumed.syscall_number,
+                    "replay {}: syscall mismatch: expected 0x{:x}, got 0x{:x}",
+                    self.state.event_idx,
+                    resumed.syscall_number,
+                    num
+                );
+                let registers = registers_from_proto(
+                    resumed.registers.as_ref().context("resumed without registers")?,
+                )?;
+                t.set_registers(&registers)?;
+                self.state.event_idx += 1;
+                self.in_syscall = Some(InSyscall::Replayed);
+                return Ok(Decision::Resumed);
             }
             Some(recordable::log_event::Event::Syscall(syscall)) => syscall.clone(),
             _ => anyhow::bail!(
@@ -1138,6 +1273,9 @@ impl Warpspeed {
             Some(InSyscall::Recording { .. }) | None => false,
         };
         self.state.last_event_instructions = t.guest_instructions();
+        if replayed {
+            self.apply_signals_here(t)?;
+        }
         Ok(replayed)
     }
 }

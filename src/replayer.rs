@@ -26,7 +26,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use anyhow::{Context, Result};
 use appbox::gdb::{GdbCommand, GdbFeatures, GdbNotification, GdbServer};
 use appbox::guest::{
-    Decision, ExecRequest, Guest, GuestEnd, Hooks, Outcome, Preempt, Program, Registers, Resume,
+    Decision, ExecRequest, Guest, GuestEnd, GuestFault, Hooks, Outcome, Preempt, Program,
+    Registers, Resume,
     Scheduler, Slice, Stop, Syscall, Target, ThreadCx, WatchKind, Watchpoint,
     MAX_INSTRUCTIONS_PER_NS,
 };
@@ -237,6 +238,8 @@ pub fn replay(
         target.environment,
     ))
     .count_instructions()
+    // Signals are replayed from the recording, not caught anew.
+    .catch_host_signals(false)
     .hooks(Replay(replayer.clone()))
     .scheduler(Replay(replayer))
     .run()
@@ -669,6 +672,17 @@ impl Hooks for Replay {
             Some(stop) => replayer.debug(t, Some(stop)),
             None => Ok(Resume::Continue),
         }
+    }
+
+    fn fault(&mut self, t: &mut ThreadCx, fault: &GuestFault) -> Result<Resume> {
+        let mut replayer = self.replayer();
+        // The guest's handler took it when recording.
+        if replayer.warpspeed.replay_fault(t)? {
+            replayer.after_event(t)?;
+            return Ok(Resume::Continue);
+        }
+        warpspeed::log_fault(t, fault);
+        Ok(Resume::End(fault.crash()))
     }
 
     fn exec(&mut self, t: &mut ThreadCx, _request: &ExecRequest) -> Result<()> {

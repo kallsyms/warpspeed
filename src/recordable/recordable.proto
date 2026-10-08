@@ -50,6 +50,30 @@ message Exec {
   repeated string envp = 3;
 }
 
+// A signal delivered to the thread, which then starts its handler. Replay gets the thread to where
+// it interrupted it (`instructions` after the previous event, with `interrupted` registers), then
+// puts it where delivering it did (`registers`, with the frame it wrote, `memory`), rather than
+// having appbox deliver it again (its signal state on replay, with one thread, isn't the
+// recording's).
+message Signal {
+  int32 signal = 1;
+  uint64 instructions = 2;
+  warpspeed.recordable.scheduling.Registers interrupted = 3;
+  warpspeed.recordable.scheduling.Registers registers = 4;
+  repeated warpspeed.recordable.SideEffects.Memory memory = 5;
+  // The guest's own fault's, which happens again on replay (and is replayed then), rather than one
+  // sent to it.
+  bool fault = 6;
+}
+
+// A syscall that left the thread somewhere other than where it returns to: sigreturn, or one a
+// signal interrupted, to be made again after its handler. Replay puts the thread's registers as
+// they were after it.
+message Resumed {
+  uint64 syscall_number = 1;
+  warpspeed.recordable.scheduling.Registers registers = 2;
+}
+
 // LogEvent is a single event in the trace.
 // It contains a program counter and a union of all possible events.
 message LogEvent {
@@ -62,5 +86,7 @@ message LogEvent {
     warpspeed.recordable.scheduling.Scheduling scheduling = 12;
     Exec exec = 13;
     Preemption preemption = 14;
+    Signal signal = 15;
+    Resumed resumed = 16;
   }
 }

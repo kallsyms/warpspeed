@@ -1,5 +1,5 @@
 .PHONY: all
-all: echo multithread time rand mmap_shared threads exec preempt reverse
+all: echo multithread time rand mmap_shared threads exec preempt reverse signals fork
 
 echo: echo.c
 	$(CC) -o $@ $^
@@ -28,6 +28,12 @@ preempt: preempt.c
 reverse: reverse.c
 	$(CC) -O1 -o $@ $^
 
+signals: signals.c
+	$(CC) -O1 -o $@ $^
+
+fork: fork.c
+	$(CC) -O1 -o $@ $^
+
 .PHONY: clean
 clean:
-	rm -f echo multithread time rand mmap_shared threads exec preempt reverse
+	rm -f echo multithread time rand mmap_shared threads exec preempt reverse signals fork

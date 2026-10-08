@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Once;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn unique_test_dir() -> PathBuf {
@@ -19,16 +20,24 @@ fn unique_test_dir() -> PathBuf {
     ))
 }
 
+/// Runs warpspeed, signed once for all the tests: re-signing it (as scripts/codesign-runner.sh
+/// does) while another test starts it replaces the file, which it can then briefly not find.
 fn warpspeed(args: &[&str]) -> Command {
+    static SIGNED: Once = Once::new();
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut command = Command::new(manifest_dir.join("scripts/codesign-runner.sh"));
-    command
-        .env(
-            "WARPSPEED_CODESIGN_ENTITLEMENTS",
-            manifest_dir.join("warpspeed.entitlements"),
-        )
-        .arg(env!("CARGO_BIN_EXE_warpspeed"))
-        .args(args);
+    let binary = env!("CARGO_BIN_EXE_warpspeed");
+    SIGNED.call_once(|| {
+        let identity = std::env::var("WARPSPEED_CODESIGN_IDENTITY").unwrap_or("-".into());
+        let status = Command::new("codesign")
+            .arg("--entitlements")
+            .arg(manifest_dir.join("warpspeed.entitlements"))
+            .args(["--force", "-s", &identity, binary])
+            .status()
+            .unwrap();
+        assert!(status.success(), "signing warpspeed failed");
+    });
+    let mut command = Command::new(binary);
+    command.args(args);
     command
 }
 

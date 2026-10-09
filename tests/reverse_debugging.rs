@@ -5,18 +5,23 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// A directory of its own for each test: the tests run at once, in one process, and the clock
+/// alone (to the microsecond, on macOS) can give them the same one.
 fn unique_test_dir() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     std::env::temp_dir().join(format!(
-        "warpspeed-reverse-test-{}-{}",
+        "warpspeed-reverse-test-{}-{}-{}",
         std::process::id(),
-        nanos
+        nanos,
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ))
 }
 

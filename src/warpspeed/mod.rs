@@ -1410,8 +1410,74 @@ impl Warpspeed {
 
         let returned = self.recorded_return(&syscall, None)?;
         self.replay_side_effects(t, &syscall, num, &args, &returned)?;
+        self.stand_in_for_descriptors(t, num, &args, &returned)?;
         self.in_syscall = Some(InSyscall::Replayed);
         Ok(Decision::Return(returned))
+    }
+
+    /// Stands in for the descriptors a syscall replay doesn't make again made when recording
+    /// (e.g. `fileport_makefd`, of a port another process sent), with /dev/null at the same
+    /// numbers, and closes them as one closes them: what the guest does with them is replayed,
+    /// but the numbers must be taken, for the syscalls replay does make again (e.g. `open`, which
+    /// gets the lowest free descriptor, or `close`) to get the recording's.
+    fn stand_in_for_descriptors(
+        &mut self,
+        t: &ThreadCx,
+        num: u64,
+        args: &[u64; 16],
+        returned: &Returned,
+    ) -> Result<()> {
+        if Self::syscall_failed(returned.flags) {
+            return Ok(());
+        }
+        let made = match num {
+            syscalls::SYS_fileport_makefd
+            | syscalls::SYS_guarded_open_np
+            | syscalls::SYS_guarded_open_dprotected_np
+            | syscalls::SYS_openbyid_np
+            | syscalls::SYS_kqueue
+            | syscalls::SYS_guarded_kqueue_np
+            | syscalls::SYS_shm_open
+            | syscalls::SYS_accept
+            | syscalls::SYS_accept_nocancel
+            | syscalls::SYS_necp_open
+            | syscalls::SYS_necp_session_open => vec![returned.x0 as i32],
+            // socketpair(domain, type, protocol, rsv): the pair, where rsv points.
+            syscalls::SYS_socketpair => {
+                let mut pair = [0u8; 8];
+                t.memory().read(args[3], &mut pair)?;
+                vec![
+                    i32::from_le_bytes(pair[..4].try_into()?),
+                    i32::from_le_bytes(pair[4..].try_into()?),
+                ]
+            }
+            // guarded_close_np(fd, guard)
+            syscalls::SYS_guarded_close_np => {
+                let fd = args[0] as i32;
+                debug!("{}: closing the stand-in for descriptor {fd}", self.state.event_idx);
+                let _ = nix::unistd::close(fd);
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        for fd in made {
+            anyhow::ensure!(
+                nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD).is_err(),
+                "replay {}: descriptor {fd} (made by syscall {num:#x} when recording) is taken",
+                self.state.event_idx
+            );
+            debug!("{}: standing in for descriptor {fd}", self.state.event_idx);
+            let null = nix::fcntl::open(
+                "/dev/null",
+                nix::fcntl::OFlag::O_RDWR,
+                nix::sys::stat::Mode::empty(),
+            )?;
+            if null != fd {
+                nix::unistd::dup2(null, fd)?;
+                nix::unistd::close(null)?;
+            }
+        }
+        Ok(())
     }
 
     /// What a syscall returned when recorded (checked against what appbox just returned, if it

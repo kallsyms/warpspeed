@@ -1,5 +1,5 @@
 .PHONY: all
-all: echo multithread time rand mmap_shared threads exec preempt reverse signals fork
+all: echo multithread time rand mmap_shared threads exec preempt reverse signals fork kernel_mappings
 
 echo: echo.c
 	$(CC) -o $@ $^
@@ -34,6 +34,9 @@ signals: signals.c
 fork: fork.c
 	$(CC) -O1 -o $@ $^
 
+kernel_mappings: kernel_mappings.c
+	$(CC) -O1 -o $@ $^
+
 .PHONY: clean
 clean:
-	rm -f echo multithread time rand mmap_shared threads exec preempt reverse signals fork
+	rm -f echo multithread time rand mmap_shared threads exec preempt reverse signals fork kernel_mappings

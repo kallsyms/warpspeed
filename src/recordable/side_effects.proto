@@ -32,4 +32,20 @@ message SideEffects {
     uint64 size = 2;
   }
   repeated Allocation allocations = 4;
+
+  // Memory the kernel mapped for the guest without it allocating it through
+  // appbox (e.g. out-of-line message memory, a memory object it mapped, or
+  // memory found as it faulted on it), as it was when recorded, which replay
+  // maps with these contents. Memory found by faulting on it before this
+  // event replays at that fault.
+  message HostMapping {
+    uint64 address = 1;
+    bytes contents = 2;
+  }
+  repeated HostMapping host_mappings = 5;
+
+  // Memory the kernel deallocated on the guest's behalf (e.g. out-of-line
+  // memory it sent with deallocate set), which replay deallocates, before
+  // mapping host_mappings (which may land in its place).
+  repeated Allocation deallocations = 6;
 }

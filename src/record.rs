@@ -94,6 +94,7 @@ pub fn record(args: &cli::RecordArgs) -> Result<()> {
 
     let mut guest = Guest::builder(Program::new(&args.executable, argv, env))
         .count_instructions()
+        .report_host_mappings(true)
         .hooks(Recorder {
             warpspeed: warpspeed.clone(),
             fault: None,

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use log::{debug, error, trace};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use appbox::applevisor as av;
 use appbox::guest::{
@@ -19,6 +19,10 @@ fn diff_memory(page_addr: u64, old: &[u8], new: &[u8]) -> Vec<side_effects::Memo
     let mut side_effects = vec![];
 
     assert!(old.len() == new.len());
+    // Most pages a syscall might have written, it didn't.
+    if old == new {
+        return side_effects;
+    }
 
     let mut start = None;
     for (i, (a, b)) in old.iter().zip(new.iter()).enumerate() {
@@ -45,11 +49,70 @@ fn diff_memory(page_addr: u64, old: &[u8], new: &[u8]) -> Vec<side_effects::Memo
     side_effects
 }
 
+/// Whether a `mach_msg2_trap` with `args` sends a `mach_vm_map` request (to appbox, which maps
+/// it).
+fn is_mach_vm_map(args: &[u64; 16]) -> bool {
+    const MACH_VM_MAP: u64 = 4811;
+    args[4] >> 32 == MACH_VM_MAP
+}
+
+/// Whether a `mach_msg2_trap` with `args` sends a `mach_vm_remap` or `mach_vm_remap_new` request
+/// to this task, which appbox places in its pool (so replay makes it again, to place the next
+/// mapping where it was), copying guest memory, which replay has too.
+fn is_remap_into_self(args: &[u64; 16]) -> bool {
+    const MACH_VM_REMAP: u64 = 4813;
+    const MACH_VM_REMAP_NEW: u64 = 4821;
+    let task_self = unsafe { nix::libc::mach_task_self() } as u64;
+    matches!(args[4] >> 32, MACH_VM_REMAP | MACH_VM_REMAP_NEW)
+        && args[3] & 0xffff_ffff == task_self
+}
+
+/// Makes the `mach_vm_map` request in a `mach_msg2_trap` with `args` map anonymous memory rather
+/// than its memory object (whose port name, after the header and descriptor count, it zeroes).
+fn take_mach_vm_map_object(args: &[u64; 16]) {
+    const OBJECT_NAME_OFFSET: u64 = 24 + 4;
+    // SAFETY: the guest's message, which is about to be sent, is host memory at the same address
+    // (guest memory is mapped 1:1).
+    unsafe { std::ptr::write_unaligned((args[0] + OBJECT_NAME_OFFSET) as *mut u32, 0) }
+}
+
+/// Reads host memory the kernel mapped for the guest, page by page, leaving pages it can't read
+/// (e.g. guard pages) zero.
+fn read_host_pages(t: &ThreadCx, address: u64, size: u64) -> Vec<u8> {
+    const PAGE: u64 = 0x4000;
+    if let Ok(contents) = t.read_host_memory(address, size as usize) {
+        return contents;
+    }
+    let mut contents = vec![0; size as usize];
+    for (i, page) in contents.chunks_mut(PAGE as usize).enumerate() {
+        if let Ok(read) = t.read_host_memory(address + i as u64 * PAGE, page.len()) {
+            page.copy_from_slice(&read);
+        }
+    }
+    contents
+}
+
+/// What a recorded event is, for messages.
+fn describe_event(event: &recordable::LogEvent) -> String {
+    match &event.event {
+        Some(recordable::log_event::Event::Syscall(syscall)) => format!(
+            "syscall {}",
+            syscalls::syscall_name(syscall.syscall_number).unwrap_or("<unknown>")
+        ),
+        Some(recordable::log_event::Event::Scheduling(_)) => "thread switch".into(),
+        Some(recordable::log_event::Event::Preemption(_)) => "preemption".into(),
+        Some(recordable::log_event::Event::Signal(_)) => "signal".into(),
+        Some(recordable::log_event::Event::Resumed(_)) => "resumed syscall".into(),
+        Some(recordable::log_event::Event::Exec(_)) => "exec".into(),
+        None => "nothing".into(),
+    }
+}
+
 type PageSnapshot = HashMap<u64, Vec<u8>>;
 
-fn snapshot_pages(vma: &Memory, args: &[u64; 16]) -> Result<PageSnapshot> {
+fn snapshot_pages(vma: &Memory, num: u64, args: &[u64; 16]) -> Result<PageSnapshot> {
     let mut pages = HashMap::new();
-    for page_addr in vma.pages_reachable(args) {
+    for page_addr in vma.pages_syscall_may_write(num, args) {
         let mut contents: Vec<u8> = vec![0; 0x1000];
         vma.read(page_addr, &mut contents)?;
         pages.insert(page_addr, contents);
@@ -202,6 +265,9 @@ pub struct ReplayState {
     last_event_instructions: u64,
     pending: HashMap<ThreadId, PendingSyscall>,
     fd_table: HashMap<i32, FdState>,
+    /// Replay only: the addresses of host mappings an upcoming event has that were mapped
+    /// already, as the guest faulted on them (see [`Warpspeed::replay_host_mapping_fault`]).
+    mapped_early: HashSet<u64>,
 }
 
 impl ReplayState {
@@ -308,6 +374,7 @@ impl Warpspeed {
                 last_event_instructions: 0,
                 pending: HashMap::new(),
                 fd_table: HashMap::new(),
+                mapped_early: HashSet::new(),
             },
             in_syscall: None,
             quiet_until: 0,
@@ -378,10 +445,12 @@ impl Warpspeed {
 
     fn record_shared_map(
         &mut self,
+        t: &ThreadCx,
         num: u64,
         args: &[u64; 16],
-        cflags: u64,
+        returned: &Returned,
     ) -> Result<Option<recordable::syscall::syscall::SharedMap>> {
+        let cflags = returned.flags;
         if num != syscalls::SYS_mmap || Self::syscall_failed(cflags) {
             return Ok(None);
         }
@@ -396,14 +465,14 @@ impl Warpspeed {
             return Ok(None);
         }
 
-        let fd_state = self
-            .state
-            .fd_table
-            .get(&fd)
-            .cloned()
-            .with_context(|| format!("missing fd tracking for shared mmap fd {}", fd))?;
+        // Not one the guest opened as we watched, e.g. one it received in a message.
+        let fd_state = match self.state.fd_table.get(&fd) {
+            Some(fd_state) => fd_state.clone(),
+            None => FdState::from_fd(fd)
+                .with_context(|| format!("shared mmap of fd {fd}, which isn't open"))?,
+        };
         if !fd_state.is_regular {
-            return Ok(None);
+            return self.record_shared_memory_map(t, args, returned.x0, fd, fd_state.path);
         }
 
         let identity = (fd_state.device, fd_state.inode);
@@ -432,6 +501,44 @@ impl Warpspeed {
             shared_file_id,
             file_offset: args[5],
             map_length: args[1],
+            recorded_fd: fd,
+        }))
+    }
+
+    /// A shared mapping of memory with no file to snapshot (e.g. POSIX shared memory) at
+    /// `address`: what it mapped is recorded as a file of its own, which replay maps instead.
+    fn record_shared_memory_map(
+        &mut self,
+        t: &ThreadCx,
+        args: &[u64; 16],
+        address: u64,
+        fd: i32,
+        path: String,
+    ) -> Result<Option<recordable::syscall::syscall::SharedMap>> {
+        /// Past this, the mapping's offset into what's mapped is implausible for shared memory.
+        const MAX_OFFSET: u64 = 1 << 30;
+        let (length, offset) = (args[1], args[5]);
+        anyhow::ensure!(
+            offset <= MAX_OFFSET,
+            "shared mmap of fd {fd} at offset {offset:#x}, which isn't a file"
+        );
+        let mut contents = vec![0; offset as usize];
+        contents.extend(read_host_pages(t, address, length));
+        let id = self.trace.shared_files.len() as u64 + 1;
+        let shared_file = recordable::trace::SharedFile {
+            id,
+            path,
+            device: 0,
+            inode: 0,
+            size: contents.len() as u64,
+            initial_contents: contents,
+        };
+        self.trace.shared_files.push(shared_file.clone());
+        self.shared_files_by_id.insert(id, shared_file);
+        Ok(Some(recordable::syscall::syscall::SharedMap {
+            shared_file_id: id,
+            file_offset: offset,
+            map_length: length,
             recorded_fd: fd,
         }))
     }
@@ -477,6 +584,13 @@ impl Warpspeed {
             if let Some(shared_file_id) = self.shared_file_id_for_fd(fd) {
                 self.rebind_fd_to_shadow_file(fd, shared_file_id)?;
             }
+        }
+
+        // A memory object (a port) only existed when recording. Mapped as anonymous memory
+        // instead, it takes the same place (and appbox's address pool moves on the same way),
+        // and its contents are the recording's host mapping (see `SideEffects.host_mappings`).
+        if num == syscalls::TRAP_mach_msg2 && is_mach_vm_map(args) {
+            take_mach_vm_map_object(args);
         }
 
         Ok(())
@@ -537,11 +651,8 @@ impl Warpspeed {
         {
             return true;
         }
-        if num == syscalls::TRAP_mach_msg2 {
-            let msgh_id = args[4] >> 32;
-            if msgh_id == 4811 {
-                return true;
-            }
+        if num == syscalls::TRAP_mach_msg2 && (is_mach_vm_map(args) || is_remap_into_self(args)) {
+            return true;
         }
 
         // And finally, exit() so appbox ends the guest.
@@ -570,15 +681,33 @@ impl Warpspeed {
             t.memory().read(address, &mut value)?;
             side_effects.memory.push(side_effects::Memory { address, value });
         }
+        for (address, size) in changes.deallocations {
+            side_effects
+                .deallocations
+                .push(side_effects::Allocation { address, size });
+        }
+        for (address, contents) in changes.host_mappings {
+            side_effects
+                .host_mappings
+                .push(side_effects::HostMapping { address, contents });
+        }
         Ok(())
     }
 
-    /// Repeats appbox's allocations on the guest's behalf, which must land where they did.
+    /// Repeats appbox's allocations on the guest's behalf, which must land where they did, and
+    /// the kernel's deallocations and mappings for it (unless the guest already faulted on those).
     fn replay_allocations(
         &mut self,
         t: &mut ThreadCx,
         side_effects: &recordable::SideEffects,
     ) -> Result<()> {
+        for deallocation in &side_effects.deallocations {
+            debug!(
+                "{}: deallocating {:#x}+{:#x}",
+                self.state.event_idx, deallocation.address, deallocation.size
+            );
+            t.deallocate_guest_memory(deallocation.address, deallocation.size)?;
+        }
         for allocation in &side_effects.allocations {
             let address = t.allocate_guest_memory(allocation.size)?;
             anyhow::ensure!(
@@ -589,7 +718,55 @@ impl Warpspeed {
                 allocation.address
             );
         }
+        for mapping in &side_effects.host_mappings {
+            debug!(
+                "{}: mapping host memory {:#x}+{:#x}",
+                self.state.event_idx,
+                mapping.address,
+                mapping.contents.len()
+            );
+            if !self.state.mapped_early.remove(&mapping.address) {
+                t.map_guest_memory(mapping.address, &mapping.contents)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Replays a fault on memory the kernel had mapped for the guest when recording, found as the
+    /// guest faulted on it, before the next event with side effects (which has it): maps it then,
+    /// for the guest to carry on. Returns whether it was such a fault.
+    pub fn replay_host_mapping_fault(&mut self, t: &mut ThreadCx, fault: &GuestFault) -> Result<bool> {
+        let Some(address) = fault.address else {
+            return Ok(false);
+        };
+        // Recorded with the next event with side effects once the guest faulted on it, which,
+        // with threads switching (e.g. a syscall that blocked, done after others), can be a few
+        // events on.
+        const HORIZON: usize = 256;
+        let upcoming = self.trace.events[self.state.event_idx..]
+            .iter()
+            .take(HORIZON)
+            .filter_map(|event| match &event.event {
+                Some(recordable::log_event::Event::Syscall(syscall)) => syscall.side_effects.as_ref(),
+                Some(recordable::log_event::Event::Preemption(preemption)) => {
+                    preemption.side_effects.as_ref()
+                }
+                _ => None,
+            });
+        let Some(mapping) = upcoming
+            .flat_map(|side_effects| &side_effects.host_mappings)
+            .find(|mapping| {
+                !self.state.mapped_early.contains(&mapping.address)
+                    && (mapping.address..mapping.address + mapping.contents.len() as u64)
+                        .contains(&address)
+            })
+        else {
+            return Ok(false);
+        };
+        let (mapping_address, contents) = (mapping.address, mapping.contents.clone());
+        self.state.mapped_early.insert(mapping_address);
+        t.map_guest_memory(mapping_address, &contents)?;
+        Ok(true)
     }
 
     /// Before a syscall: notes what's needed to record it once done.
@@ -603,7 +780,7 @@ impl Warpspeed {
         );
         self.in_syscall = Some(InSyscall::Recording {
             tid: t.thread(),
-            before_pages: snapshot_pages(&t.memory(), &call.args)?,
+            before_pages: snapshot_pages(&t.memory(), call.number, &call.args)?,
         });
         Ok(())
     }
@@ -699,7 +876,7 @@ impl Warpspeed {
                 .map(|m| (m.address, m.address + m.value.len() as u64))
                 .collect::<Vec<_>>()
         );
-        let shared_map = self.record_shared_map(num, &args, returned.flags)?;
+        let shared_map = self.record_shared_map(t, num, &args, &returned)?;
 
         let cpsr =
             (t.vcpu().get_sys_reg(av::SysReg::SPSR_EL1)? & !(0b1111 << 28)) | returned.flags;
@@ -1124,10 +1301,14 @@ impl Warpspeed {
         };
         anyhow::ensure!(
             elr == event.pc,
-            "replay {}: pc mismatch: expected 0x{:x}, got 0x{:x}",
+            "replay {}: pc mismatch: expected 0x{:x} (a {} on thread {}), got 0x{:x} ({} on \
+             thread {tid})",
             self.state.event_idx,
             event.pc,
-            elr
+            describe_event(event),
+            event.tid,
+            elr,
+            call.name().unwrap_or("<unknown>"),
         );
         anyhow::ensure!(
             tid == event.tid,

@@ -240,6 +240,8 @@ pub fn replay(
     .count_instructions()
     // Signals are replayed from the recording, not caught anew.
     .catch_host_signals(false)
+    // Memory the kernel mapped for the guest is replayed from the recording too.
+    .map_host_memory_on_fault(false)
     .hooks(Replay(replayer.clone()))
     .scheduler(Replay(replayer))
     .run()
@@ -676,6 +678,10 @@ impl Hooks for Replay {
 
     fn fault(&mut self, t: &mut ThreadCx, fault: &GuestFault) -> Result<Resume> {
         let mut replayer = self.replayer();
+        // Memory the kernel had mapped for the guest when recording.
+        if replayer.warpspeed.replay_host_mapping_fault(t, fault)? {
+            return Ok(Resume::Continue);
+        }
         // The guest's handler took it when recording.
         if replayer.warpspeed.replay_fault(t)? {
             replayer.after_event(t)?;
@@ -803,7 +809,13 @@ impl Scheduler for Replay {
             return replayer.restart(t);
         }
         let event = replayer.event();
-        replayer.careful.insert(event);
+        // Missed carefully too (with breakpoints alone): the guest isn't where the recording
+        // says it was, so replay has diverged.
+        anyhow::ensure!(
+            replayer.careful.insert(event),
+            "replay {event}: diverged: the preemption isn't where it was recorded (the guest got \
+             somewhere else)"
+        );
         if let Goal::Debugger | Goal::Step = replayer.goal {
             info!("Restarting replay to find the preemption at event {event} carefully");
             // What's been replayed up to it was already reported.

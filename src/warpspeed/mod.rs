@@ -1089,6 +1089,10 @@ impl Warpspeed {
                     instructions: preemption.instructions - self.state.last_event_instructions,
                     registers: Some(registers_to_proto(&preemption.registers)),
                     side_effects: Some(side_effects),
+                    stack_digest: t
+                        .memory()
+                        .stack_digest(preemption.registers.sp)
+                        .unwrap_or(0),
                 },
             )),
         })?;
@@ -1163,20 +1167,24 @@ impl Warpspeed {
 
     /// Where the current thread is next interrupted, if replay's next event is a preemption or
     /// a signal sent to it: how many guest instructions after the previous event (as counted when
-    /// recording), and where.
-    pub fn next_preemption(&self) -> Option<(u64, Registers)> {
+    /// recording), and where (its registers, and its stack's digest if known).
+    pub fn next_preemption(&self) -> Option<(u64, Registers, Option<u64>)> {
         let event = self.events.get(self.state.event_idx)?;
-        let (instructions, registers) = match &event.event {
-            Some(recordable::log_event::Event::Preemption(preemption)) => {
-                (preemption.instructions, preemption.registers.as_ref()?)
-            }
+        let (instructions, registers, digest) = match &event.event {
+            Some(recordable::log_event::Event::Preemption(preemption)) => (
+                preemption.instructions,
+                preemption.registers.as_ref()?,
+                preemption.stack_digest,
+            ),
             Some(recordable::log_event::Event::Signal(signal)) if !signal.fault => {
-                (signal.instructions, signal.interrupted.as_ref()?)
+                (signal.instructions, signal.interrupted.as_ref()?, signal.stack_digest)
             }
             _ => return None,
         };
         let registers = registers_from_proto(registers).ok()?;
-        (event.tid == self.state.current_tid).then_some((instructions, registers))
+        // 0 when unknown (e.g. recorded before stacks were digested).
+        let digest = (digest != 0).then_some(digest);
+        (event.tid == self.state.current_tid).then_some((instructions, registers, digest))
     }
 
     /// Replays the next event, a preemption or a signal, once the guest is where it was
@@ -1236,6 +1244,11 @@ impl Warpspeed {
                     pages: Vec::new(),
                 }],
                 fault: delivery.cause == SignalCause::Fault,
+                // Above where delivering it put the frame.
+                stack_digest: t
+                    .memory()
+                    .stack_digest(delivery.interrupted.sp)
+                    .unwrap_or(0),
             })),
         })?;
         self.state.event_idx += 1;

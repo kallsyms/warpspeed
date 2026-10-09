@@ -80,6 +80,8 @@ struct Position {
     event: usize,
     instructions: u64,
     registers: Registers,
+    /// The thread's stack's digest there, if known (see appbox's `Target::stack_digest`).
+    stack_digest: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -126,6 +128,7 @@ impl Checkpoint {
             event: self.event(),
             instructions: 0,
             registers: self.registers.clone(),
+            stack_digest: None,
         }
     }
 
@@ -152,7 +155,8 @@ enum Goal {
     Trail {
         target: Position,
         near: bool,
-        previous: Option<Registers>,
+        /// The registers and stack digest stepped from.
+        previous: Option<(Registers, Option<u64>)>,
     },
     /// Reverse-step: to the start of event `event`, then to where the event after it began: its
     /// thread's preemption ([`Goal::ReplayTo`]) or syscall ([`Goal::BackOut`]).
@@ -269,10 +273,12 @@ impl Replayer {
     }
 
     fn position(&self, t: &ThreadCx) -> Result<Position> {
+        let registers = t.registers()?;
         Ok(Position {
             event: self.event(),
             instructions: t.guest_instructions() - self.warpspeed.last_event_instructions(),
-            registers: t.registers()?,
+            stack_digest: t.memory().stack_digest(registers.sp),
+            registers,
         })
     }
 
@@ -281,6 +287,7 @@ impl Replayer {
         Target {
             instructions: self.warpspeed.last_event_instructions() + position.instructions,
             registers: position.registers.clone(),
+            stack_digest: position.stack_digest,
             careful: self.careful.contains(&position.event),
             max_instructions_per_ns: self.max_instructions_per_ns,
         }
@@ -417,22 +424,26 @@ impl Replayer {
     /// Trailing a reverse-step's target: whether to step on, having noted where the guest is.
     fn trail(&mut self, t: &mut ThreadCx) -> Result<bool> {
         let registers = t.registers()?;
+        let stack_digest = t.memory().stack_digest(registers.sp);
         let Goal::Trail {
             target, previous, ..
         } = &mut self.goal
         else {
             unreachable!("not trailing");
         };
-        if !same_point(&registers, &target.registers) {
-            *previous = Some(registers);
+        let at_target = same_point(&registers, &target.registers)
+            && target.stack_digest.is_none_or(|digest| stack_digest == Some(digest));
+        if !at_target {
+            *previous = Some((registers, stack_digest));
             return Ok(true);
         }
         let target = target.clone();
         match previous.take() {
             // The instruction count is the target's, as the count drifts while stepping.
-            Some(registers) => {
+            Some((registers, stack_digest)) => {
                 self.goal = Goal::ReplayTo(Position {
                     registers,
+                    stack_digest,
                     ..target.clone()
                 });
                 self.restore(t, self.checkpoint_before(target.event))?;
@@ -753,10 +764,11 @@ impl Scheduler for Replay {
             }
             Goal::ToBeforeEvent(before) if before == event => {
                 replayer.goal = match replayer.warpspeed.next_preemption() {
-                    Some((instructions, registers)) => Goal::ReplayTo(Position {
+                    Some((instructions, registers, stack_digest)) => Goal::ReplayTo(Position {
                         event,
                         instructions,
                         registers,
+                        stack_digest,
                     }),
                     None => Goal::BackOut(event),
                 };
@@ -780,10 +792,11 @@ impl Scheduler for Replay {
             return Ok(Slice::At(replayer.target(end)));
         }
         Ok(match replayer.warpspeed.next_preemption() {
-            Some((instructions, registers)) => Slice::At(replayer.target(&Position {
+            Some((instructions, registers, stack_digest)) => Slice::At(replayer.target(&Position {
                 event,
                 instructions,
                 registers,
+                stack_digest,
             })),
             None => Slice::Unlimited,
         })

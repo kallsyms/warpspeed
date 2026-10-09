@@ -52,6 +52,9 @@ message Preemption {
   warpspeed.recordable.scheduling.Registers registers = 2;
   // What appbox did to guest memory while switching threads (e.g. delivering kevents).
   warpspeed.recordable.SideEffects side_effects = 3;
+  // The thread's stack's digest there (see appbox's `Memory::stack_digest`), which tells apart
+  // points with the same registers (e.g. the same call each time around a loop); 0 if unknown.
+  uint64 stack_digest = 4;
 }
 
 // The guest replaced its image, as with execve().
@@ -75,6 +78,8 @@ message Signal {
   // The guest's own fault's, which happens again on replay (and is replayed then), rather than one
   // sent to it.
   bool fault = 6;
+  // The thread's stack's digest where it was interrupted (as `Preemption.stack_digest`).
+  uint64 stack_digest = 7;
 }
 
 // A syscall that left the thread somewhere other than where it returns to: sigreturn, or one a

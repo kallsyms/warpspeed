@@ -687,6 +687,11 @@ impl Warpspeed {
                 .push(side_effects::Allocation { address, size });
         }
         for (address, contents) in changes.host_mappings {
+            debug!(
+                "{}: recording host mapping {address:#x}+{:#x}",
+                self.trace.events.len(),
+                contents.len()
+            );
             side_effects
                 .host_mappings
                 .push(side_effects::HostMapping { address, contents });
@@ -866,6 +871,11 @@ impl Warpspeed {
                 });
             }
             _ => side_effects.memory.extend(diff_pages(&t.memory(), before_pages)?),
+        }
+        if num == syscalls::SYS_mmap {
+            side_effects
+                .memory
+                .extend(private_file_mapping_contents(t, &args, &returned)?);
         }
         self.record_guest_memory_changes(t, &mut side_effects)?;
         trace!(
@@ -1459,4 +1469,45 @@ impl Warpspeed {
         }
         Ok(replayed)
     }
+}
+
+/// What a private mapping of a file (`mmap` with `args`, which returned `returned`) has, if the
+/// file could change before a replay maps it again (it isn't on a read-only volume, as the
+/// system's is): e.g. a preferences plist a daemon rewrites meanwhile.
+fn private_file_mapping_contents(
+    t: &ThreadCx,
+    args: &[u64; 16],
+    returned: &Returned,
+) -> Result<Option<recordable::side_effects::Memory>> {
+    let flags = args[3] as i32;
+    let fd = args[4] as i32;
+    if Warpspeed::syscall_failed(returned.flags)
+        || flags & nix::libc::MAP_PRIVATE == 0
+        || flags & nix::libc::MAP_ANON != 0
+        || fd < 0
+    {
+        return Ok(None);
+    }
+    let Ok(stat) = nix::sys::stat::fstat(fd) else {
+        return Ok(None);
+    };
+    if stat.st_mode & nix::libc::S_IFMT != nix::libc::S_IFREG {
+        return Ok(None);
+    }
+    let mut fs = std::mem::MaybeUninit::<nix::libc::statfs>::uninit();
+    if unsafe { nix::libc::fstatfs(fd, fs.as_mut_ptr()) } != 0 {
+        return Ok(None);
+    }
+    if unsafe { fs.assume_init() }.f_flags & nix::libc::MNT_RDONLY as u32 != 0 {
+        return Ok(None);
+    }
+    // Only up to the end of the file: pages past it aren't there to read.
+    let offset = args[5];
+    let len = args[1].min((stat.st_size as u64).saturating_sub(offset));
+    let mut value = vec![0; len as usize];
+    t.memory().read(returned.x0, &mut value)?;
+    Ok(Some(recordable::side_effects::Memory {
+        address: returned.x0,
+        value,
+    }))
 }

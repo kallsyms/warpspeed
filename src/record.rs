@@ -90,6 +90,7 @@ pub fn record(args: &cli::RecordArgs) -> Result<()> {
         target: Some(target),
         events: vec![],
         shared_files: vec![],
+        malloc_entropy: vec![],
     })?));
 
     let mut guest = Guest::builder(Program::new(&args.executable, argv, env))
@@ -103,6 +104,10 @@ pub fn record(args: &cli::RecordArgs) -> Result<()> {
         guest = guest.hooks(GdbHooks::new(port, args.gdb_wait)?);
     }
     let pid = std::process::id();
+    let guest = guest.build()?;
+    if let Some(entropy) = guest.malloc_entropy() {
+        warpspeed.lock().unwrap().trace.malloc_entropy = entropy.to_vec();
+    }
     let end = guest.run()?;
     // A child the guest forked, which isn't recorded (its hooks dropped themselves): the trace is
     // the parent's to write.

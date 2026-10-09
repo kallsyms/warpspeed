@@ -29,6 +29,9 @@ message Trace {
   Target target = 1;
   repeated LogEvent events = 2;
   repeated SharedFile shared_files = 3;
+  // The guest's `malloc_entropy` (two words), which places its heap and seeds its malloc's
+  // randomization; replay gives it the same. Empty if appbox didn't place it.
+  repeated uint64 malloc_entropy = 4;
 }
 
 // The current thread's time slice ran out at an instruction that isn't a syscall. The next event

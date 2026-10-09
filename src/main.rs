@@ -18,8 +18,10 @@ fn main() -> Result<()> {
 
     let args = cli::Cli::parse();
 
+    // RUST_LOG, if set, on top of -v's level, e.g. RUST_LOG=appbox::vm=debug.
     env_logger::Builder::new()
         .filter_level(args.verbose.log_level_filter())
+        .parse_default_env()
         .init();
 
     match args.command {

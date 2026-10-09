@@ -197,6 +197,7 @@ pub fn replay(
     max_instructions_per_ns: Option<f64>,
 ) -> Result<GuestEnd> {
     let target = trace.target.clone().context("trace missing target")?;
+    let malloc_entropy = <[u64; 2]>::try_from(trace.malloc_entropy.as_slice()).ok();
     let debugger = debugger
         .map(|port| {
             let server = GdbServer::start(
@@ -232,7 +233,7 @@ pub fn replay(
         hit_counts_event: 0,
         report_hits_from: 0,
     }));
-    Guest::builder(Program::new(
+    let mut guest = Guest::builder(Program::new(
         target.path,
         target.arguments,
         target.environment,
@@ -243,8 +244,12 @@ pub fn replay(
     // Memory the kernel mapped for the guest is replayed from the recording too.
     .map_host_memory_on_fault(false)
     .hooks(Replay(replayer.clone()))
-    .scheduler(Replay(replayer))
-    .run()
+    .scheduler(Replay(replayer));
+    // Its malloc places its heap and randomizes as it did.
+    if let Some(entropy) = malloc_entropy {
+        guest = guest.malloc_entropy(entropy);
+    }
+    guest.run()
 }
 
 fn same_point(a: &Registers, b: &Registers) -> bool {

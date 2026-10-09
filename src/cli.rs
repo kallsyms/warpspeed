@@ -39,16 +39,24 @@ pub struct RecordArgs {
     #[clap(long)]
     pub gdb_wait: bool,
 
+    /// Don't capture what the target's windows look like (for `replay --show`)
+    #[clap(long)]
+    pub no_frames: bool,
+
     /// Target arguments
     #[clap(allow_hyphen_values = true)]
     pub arguments: Vec<String>,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct ReplayArgs {
     /// Input filename of the trace
     #[clap(required = true)]
     pub trace_filename: String,
+
+    /// Show what the target's windows looked like as it replays, in a window of its own
+    #[clap(long)]
+    pub show: bool,
 
     /// Port to listen on for a gdb client
     #[clap(long)]

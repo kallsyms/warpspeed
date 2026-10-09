@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 
+mod capture;
 mod cli;
 mod record;
 mod recordable;
@@ -9,6 +10,7 @@ mod replayer;
 mod warpspeed;
 mod shared_files;
 mod trace_file;
+mod viewer;
 
 fn main() -> Result<()> {
     // Record and replay need the same host (and so guest) address space layout.

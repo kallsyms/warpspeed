@@ -21,6 +21,7 @@
 //! an event.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
@@ -36,6 +37,10 @@ use log::{debug, info, warn};
 use crate::trace_file::Events;
 use crate::recordable::Trace;
 use crate::warpspeed::{self, ReplayState, Warpspeed};
+
+/// The event replay is at (for showing what the guest's windows looked like then, see
+/// `viewer`).
+pub static CURRENT_EVENT: AtomicUsize = AtomicUsize::new(0);
 
 /// Guest instructions between checkpoints.
 const CHECKPOINT_EVERY: u64 = 50_000_000;
@@ -528,6 +533,7 @@ impl Replayer {
         t.restore(&checkpoint.appbox)?;
         self.warpspeed
             .set_state(checkpoint.state.clone(), t.guest_instructions());
+        CURRENT_EVENT.store(self.event(), Ordering::Relaxed);
         self.warpspeed.set_quiet_until(self.high_water);
         self.instructions_at_checkpoint = t.guest_instructions();
         self.hit_counts.clear();
@@ -577,6 +583,7 @@ impl Replayer {
 
     /// After replaying an event: checkpointing, and watchpoints on what the event wrote.
     fn after_event(&mut self, t: &mut ThreadCx) -> Result<()> {
+        CURRENT_EVENT.store(self.event(), Ordering::Relaxed);
         let checkpointing = matches!(self.goal, Goal::Debugger | Goal::Step);
         if checkpointing
             && t.guest_instructions() - self.instructions_at_checkpoint >= self.checkpoint_every

@@ -7,6 +7,7 @@ use appbox::guest::{
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::capture::Capturer;
 use crate::cli;
 use crate::recordable;
 use crate::trace_file::{EventWriter, Events};
@@ -111,7 +112,14 @@ pub fn record(args: &cli::RecordArgs) -> Result<()> {
     if let Some(entropy) = guest.malloc_entropy() {
         warpspeed.lock().unwrap().trace.malloc_entropy = entropy.to_vec();
     }
-    let end = guest.run()?;
+    let capturer = (!args.no_frames).then(|| Capturer::start(warpspeed.clone()));
+    let end = guest.run();
+    if std::process::id() == pid {
+        if let Some(capturer) = capturer {
+            capturer.stop();
+        }
+    }
+    let end = end?;
     // A child the guest forked, which isn't recorded (its hooks dropped themselves): the trace is
     // the parent's to write.
     if std::process::id() != pid {

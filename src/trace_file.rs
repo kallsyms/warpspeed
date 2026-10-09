@@ -2,7 +2,8 @@
 //! memory whole (a GUI app's can be gigabytes).
 //!
 //! The file is [`MAGIC`], then records, each a little-endian `u32` length and that much: an
-//! encoded `LogEvent`, or, with [`PAGE_RECORD`] set in the length, a page of memory contents.
+//! encoded `LogEvent`, or, with [`PAGE_RECORD`] set in the length, a page of memory contents, or
+//! with [`FRAME_RECORD`], an encoded `Frame` (what the guest's windows looked like).
 //! Then the rest of the trace (a `Trace` without its events, e.g. the files the guest shared,
 //! which recording only knows at the end), its length as a little-endian `u64`, and
 //! [`END_MAGIC`].
@@ -24,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use prost::Message;
 
-use crate::recordable::{log_event, scheduling, LogEvent, SideEffects, Trace};
+use crate::recordable::{log_event, scheduling, Frame, LogEvent, SideEffects, Trace};
 
 const MAGIC: &[u8; 8] = b"WSTRACE\x03";
 const END_MAGIC: &[u8; 8] = b"WSTREND\x03";
@@ -33,6 +34,9 @@ const MAGICS_WITHOUT_PAGES: (&[u8; 8], &[u8; 8]) = (b"WSTRACE\x02", b"WSTREND\x0
 
 /// Set in a record's length if it's a page.
 const PAGE_RECORD: u32 = 1 << 31;
+/// Set in a record's length if it's a frame.
+const FRAME_RECORD: u32 = 1 << 30;
+const RECORD_KINDS: u32 = PAGE_RECORD | FRAME_RECORD;
 /// How much of memory contents a page has (but the last of them, which has the rest).
 const PAGE_SIZE: usize = 0x4000;
 
@@ -66,6 +70,14 @@ impl Events {
     pub fn push(&mut self, event: LogEvent) -> Result<()> {
         match self {
             Events::Writing(writer) => writer.push(&event),
+            Events::Reading(_) => anyhow::bail!("recording into a trace being replayed"),
+        }
+    }
+
+    /// Records what the guest's windows look like now (see `Frame`).
+    pub fn push_frame(&mut self, frame: Frame) -> Result<()> {
+        match self {
+            Events::Writing(writer) => writer.push_frame(frame),
             Events::Reading(_) => anyhow::bail!("recording into a trace being replayed"),
         }
     }
@@ -114,12 +126,29 @@ impl EventWriter {
         let encoded = event.encode_to_vec();
         let len = u32::try_from(encoded.len())
             .ok()
-            .filter(|&len| len & PAGE_RECORD == 0)
-            .context("an event over 2 GiB")?;
+            .filter(|&len| len & RECORD_KINDS == 0)
+            .context("an event over 1 GiB")?;
         let out = self.out()?;
         out.write_all(&len.to_le_bytes())?;
         out.write_all(&encoded)?;
         self.len += 1;
+        Ok(())
+    }
+
+    /// Records `frame`, what the guest's windows look like as of the events so far.
+    pub fn push_frame(&mut self, mut frame: Frame) -> Result<()> {
+        frame.event = self.len as u64;
+        let mut pixels = std::mem::take(&mut frame.pixels);
+        self.store_pages(0, &mut pixels, &mut frame.pages)?;
+        frame.pixels = pixels;
+        let encoded = frame.encode_to_vec();
+        let len = u32::try_from(encoded.len())
+            .ok()
+            .filter(|&len| len & RECORD_KINDS == 0)
+            .context("a frame over 1 GiB")?;
+        let out = self.out()?;
+        out.write_all(&(len | FRAME_RECORD).to_le_bytes())?;
+        out.write_all(&encoded)?;
         Ok(())
     }
 
@@ -184,6 +213,8 @@ pub struct EventReader {
     offsets: Vec<(usize, usize)>,
     /// Where each page is in the file, and how long it is.
     pages: Vec<(usize, usize)>,
+    /// The frames, by the event they're from (their pixels still pages).
+    frames: Vec<Frame>,
     decoded: Mutex<Vec<(usize, Arc<LogEvent>)>>,
 }
 
@@ -217,6 +248,7 @@ impl EventReader {
             map_len,
             offsets: Vec::new(),
             pages: Vec::new(),
+            frames: Vec::new(),
             decoded: Mutex::new(Vec::new()),
         };
         let trace = reader.index().with_context(|| format!("reading {}", path.display()))?;
@@ -244,7 +276,7 @@ impl EventReader {
             .checked_sub(footer_len)
             .context("the trace's end is corrupt")?;
         let trace = Trace::decode(&bytes[footer_start..end - 8])?;
-        let (mut offsets, mut pages) = (Vec::new(), Vec::new());
+        let (mut offsets, mut pages, mut frames) = (Vec::new(), Vec::new(), Vec::new());
         let mut at = MAGIC.len();
         while at < footer_start {
             let header = u32::from_le_bytes(
@@ -253,10 +285,12 @@ impl EventReader {
                     .context("a record's length is cut off")?
                     .try_into()?,
             );
-            let len = (header & !PAGE_RECORD) as usize;
+            let len = (header & !RECORD_KINDS) as usize;
             anyhow::ensure!(at + 4 + len <= footer_start, "a record is cut off");
             if header & PAGE_RECORD != 0 {
                 pages.push((at + 4, len));
+            } else if header & FRAME_RECORD != 0 {
+                frames.push(Frame::decode(&bytes[at + 4..at + 4 + len])?);
             } else {
                 offsets.push((at + 4, len));
             }
@@ -264,11 +298,34 @@ impl EventReader {
         }
         self.offsets = offsets;
         self.pages = pages;
+        self.frames = frames;
         Ok(trace)
     }
 
     pub fn len(&self) -> usize {
         self.offsets.len()
+    }
+
+    /// Whether the recording has frames (see [`Self::frame_at`]).
+    pub fn has_frames(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
+    /// Which frame the guest's windows showed at event `event` (the last one recorded by then),
+    /// if there was one yet.
+    pub fn frame_index_at(&self, event: usize) -> Option<usize> {
+        self.frames
+            .partition_point(|frame| frame.event <= event as u64)
+            .checked_sub(1)
+    }
+
+    /// Frame `index`, with its pixels.
+    pub fn frame(&self, index: usize) -> Option<Frame> {
+        let mut frame = self.frames.get(index)?.clone();
+        let mut pixels = std::mem::take(&mut frame.pixels);
+        self.load_pages(&mut pixels, &mut frame.pages).ok()?;
+        frame.pixels = pixels;
+        Some(frame)
     }
 
     fn get(&self, index: usize) -> Option<Arc<LogEvent>> {

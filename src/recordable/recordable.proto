@@ -85,6 +85,20 @@ message Resumed {
   warpspeed.recordable.scheduling.Registers registers = 2;
 }
 
+// What the guest's windows looked like, captured as it was recorded (replay doesn't draw them:
+// the window server does), from event `event` on until the next frame. Pixels are 32-bit BGRA
+// (premultiplied alpha, little-endian), `bytes_per_row` apart, the windows where they were
+// relative to each other.
+message Frame {
+  uint64 event = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 bytes_per_row = 4;
+  bytes pixels = 5;
+  // In a trace file, the pixels are stored as these pages (see `trace_file`), instead.
+  repeated uint64 pages = 6;
+}
+
 // LogEvent is a single event in the trace.
 // It contains a program counter and a union of all possible events.
 message LogEvent {

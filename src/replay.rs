@@ -8,6 +8,16 @@ use crate::replayer;
 use crate::trace_file::{EventReader, Events};
 
 pub fn replay(args: &cli::ReplayArgs) -> Result<()> {
+    if args.show {
+        let replaying = args.clone();
+        return crate::viewer::run(Path::new(&args.trace_filename), move || {
+            replay_trace(&replaying)
+        });
+    }
+    replay_trace(args)
+}
+
+fn replay_trace(args: &cli::ReplayArgs) -> Result<()> {
     // The memory the kernel mapped for the guest when recording goes back where it was, which
     // the recording loaded here mustn't have taken.
     let low = appbox::guest::LowReservation::take().unwrap_or_default();

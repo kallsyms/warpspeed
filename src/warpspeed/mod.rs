@@ -515,6 +515,11 @@ impl Warpspeed {
         if !fd_state.is_regular {
             return self.record_shared_memory_map(t, args, returned.x0, fd, fd_state.path);
         }
+        // Nothing changes it, so replay maps it as is (e.g. the system's ICU data, tens of
+        // megabytes).
+        if on_read_only_volume(fd) {
+            return Ok(None);
+        }
 
         let identity = (fd_state.device, fd_state.inode);
         let shared_file_id = if let Some(id) = self.shared_file_ids_by_identity.get(&identity) {
@@ -1602,6 +1607,18 @@ impl Warpspeed {
     }
 }
 
+/// Whether descriptor `fd`'s file is on a read-only volume (as the system's is), so it's the same
+/// when replaying.
+fn on_read_only_volume(fd: i32) -> bool {
+    let mut fs = std::mem::MaybeUninit::<nix::libc::statfs>::uninit();
+    if unsafe { nix::libc::fstatfs(fd, fs.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: fstatfs filled it in.
+    let fs = unsafe { fs.assume_init() };
+    fs.f_flags & nix::libc::MNT_RDONLY as u32 != 0
+}
+
 /// What a private mapping of a file (`mmap` with `args`, which returned `returned`) has, if the
 /// file could change before a replay maps it again (it isn't on a read-only volume, as the
 /// system's is): e.g. a preferences plist a daemon rewrites meanwhile.
@@ -1625,11 +1642,7 @@ fn private_file_mapping_contents(
     if stat.st_mode & nix::libc::S_IFMT != nix::libc::S_IFREG {
         return Ok(None);
     }
-    let mut fs = std::mem::MaybeUninit::<nix::libc::statfs>::uninit();
-    if unsafe { nix::libc::fstatfs(fd, fs.as_mut_ptr()) } != 0 {
-        return Ok(None);
-    }
-    if unsafe { fs.assume_init() }.f_flags & nix::libc::MNT_RDONLY as u32 != 0 {
+    if on_read_only_volume(fd) {
         return Ok(None);
     }
     // Only up to the end of the file: pages past it aren't there to read.

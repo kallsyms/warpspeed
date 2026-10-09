@@ -3,7 +3,7 @@ use nix::sys::stat::fstat;
 use nix::unistd::dup2;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -60,12 +60,30 @@ impl ShadowFile {
         })?;
         file.flush()?;
 
-        Ok(Self { path, file })
+        Ok(Self {
+            path,
+            file: out_of_the_guests_way(file)?,
+        })
     }
 
     pub fn fd(&self) -> RawFd {
         self.file.as_raw_fd()
     }
+}
+
+/// The lowest descriptor warpspeed's own files get (see [`out_of_the_guests_way`]).
+const OUT_OF_THE_WAY_FD: i32 = 256;
+
+/// `file`, on a descriptor out of the guest's way: it shares the process's descriptors, getting
+/// the lowest free ones, which must be the same recording and replaying, whatever files
+/// warpspeed has open in each (e.g. the trace being written, or shared files' shadows).
+pub fn out_of_the_guests_way(file: File) -> Result<File> {
+    let high = nix::fcntl::fcntl(
+        file.as_raw_fd(),
+        nix::fcntl::FcntlArg::F_DUPFD_CLOEXEC(OUT_OF_THE_WAY_FD),
+    )?;
+    // SAFETY: `high` is a descriptor of our own, which nothing else will close.
+    Ok(unsafe { File::from_raw_fd(high) })
 }
 
 pub fn read_fd_contents(fd: i32, size: usize) -> Result<Vec<u8>> {

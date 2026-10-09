@@ -33,6 +33,7 @@ use appbox::guest::{
 };
 use log::{debug, info, warn};
 
+use crate::trace_file::Events;
 use crate::recordable::Trace;
 use crate::warpspeed::{self, ReplayState, Warpspeed};
 
@@ -193,6 +194,7 @@ struct Replayer {
 /// preemption: the guest is assumed to run no faster than this until the first miss.
 pub fn replay(
     trace: Trace,
+    events: Events,
     debugger: Option<u16>,
     max_instructions_per_ns: Option<f64>,
 ) -> Result<GuestEnd> {
@@ -212,7 +214,7 @@ pub fn replay(
         })
         .transpose()?;
     let replayer = Arc::new(Mutex::new(Replayer {
-        warpspeed: Warpspeed::new(trace)?,
+        warpspeed: Warpspeed::new(trace, events)?,
         debugger,
         breakpoints: Vec::new(),
         watchpoints: Vec::new(),

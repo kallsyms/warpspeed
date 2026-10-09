@@ -11,6 +11,8 @@ use appbox::guest::{
 use appbox::syscalls;
 
 use crate::recordable;
+use crate::recordable::LogEvent;
+use crate::trace_file::Events;
 use crate::recordable::scheduling;
 use crate::recordable::side_effects;
 use crate::shared_files::{self, FdState, ShadowFile};
@@ -295,7 +297,9 @@ enum InSyscall {
 }
 
 pub struct Warpspeed {
+    /// The trace, but for its events.
     pub trace: recordable::Trace,
+    pub events: Events,
     state: ReplayState,
     in_syscall: Option<InSyscall>,
     /// Replay only: events before this were already replayed once, so their writes to
@@ -348,7 +352,7 @@ fn set_returned(vcpu: &av::Vcpu, returned: &Returned) -> Result<()> {
 }
 
 impl Warpspeed {
-    pub fn new(trace: recordable::Trace) -> Result<Self> {
+    pub fn new(trace: recordable::Trace, events: Events) -> Result<Self> {
         let shared_file_ids_by_identity = trace
             .shared_files
             .iter()
@@ -368,6 +372,7 @@ impl Warpspeed {
 
         Ok(Self {
             trace,
+            events,
             state: ReplayState {
                 event_idx: 0,
                 current_tid: 0,
@@ -687,9 +692,13 @@ impl Warpspeed {
                 .push(side_effects::Allocation { address, size });
         }
         for (address, contents) in changes.host_mappings {
+            self.trace.host_mapping_ranges.push(recordable::trace::Range {
+                address,
+                size: contents.len() as u64,
+            });
             debug!(
                 "{}: recording host mapping {address:#x}+{:#x}",
-                self.trace.events.len(),
+                self.events.len(),
                 contents.len()
             );
             side_effects
@@ -748,27 +757,41 @@ impl Warpspeed {
         // with threads switching (e.g. a syscall that blocked, done after others), can be a few
         // events on.
         const HORIZON: usize = 256;
-        let upcoming = self.trace.events[self.state.event_idx..]
-            .iter()
+        let upcoming = (self.state.event_idx..)
             .take(HORIZON)
-            .filter_map(|event| match &event.event {
+            .map_while(|index| self.events.get(index));
+        let mut found = None;
+        for event in upcoming {
+            let side_effects = match &event.event {
                 Some(recordable::log_event::Event::Syscall(syscall)) => syscall.side_effects.as_ref(),
                 Some(recordable::log_event::Event::Preemption(preemption)) => {
                     preemption.side_effects.as_ref()
                 }
                 _ => None,
-            });
-        let Some(mapping) = upcoming
-            .flat_map(|side_effects| &side_effects.host_mappings)
-            .find(|mapping| {
-                !self.state.mapped_early.contains(&mapping.address)
-                    && (mapping.address..mapping.address + mapping.contents.len() as u64)
-                        .contains(&address)
-            })
-        else {
+            };
+            found = side_effects
+                .iter()
+                .flat_map(|side_effects| &side_effects.host_mappings)
+                .find(|mapping| {
+                    !self.state.mapped_early.contains(&mapping.address)
+                        && (mapping.address..mapping.address + mapping.contents.len() as u64)
+                            .contains(&address)
+                })
+                .map(|mapping| (mapping.address, mapping.contents.clone()));
+            if found.is_some() {
+                break;
+            }
+        }
+        let Some((mapping_address, contents)) = found else {
             return Ok(false);
         };
-        let (mapping_address, contents) = (mapping.address, mapping.contents.clone());
+        debug!(
+            "{}: mapping host memory {mapping_address:#x}+{:#x} early, the guest having faulted \
+             on {address:#x} ({} bytes nonzero)",
+            self.state.event_idx,
+            contents.len(),
+            contents.iter().filter(|&&b| b != 0).count()
+        );
         self.state.mapped_early.insert(mapping_address);
         t.map_guest_memory(mapping_address, &contents)?;
         Ok(true)
@@ -819,7 +842,7 @@ impl Warpspeed {
             // The process ending (e.g. with its last thread) must happen on replay too.
             Outcome::Ended(GuestEnd::Exited(_)) => (Returned { x0: 0, x1: 0, flags: 0 }, true),
             Outcome::Exec(request) => {
-                self.trace.events.push(recordable::LogEvent {
+                self.events.push(recordable::LogEvent {
                     pc: elr,
                     register_state: args.to_vec(),
                     tid,
@@ -828,7 +851,7 @@ impl Warpspeed {
                         argv: request.argv.clone(),
                         envp: request.envp.clone(),
                     })),
-                });
+                })?;
                 self.state.event_idx += 1;
                 return Ok(());
             }
@@ -839,7 +862,7 @@ impl Warpspeed {
                 // Left elsewhere than where it returns to (sigreturn, or interrupted by a
                 // signal and to be made again).
                 let registers = t.registers()?;
-                self.trace.events.push(recordable::LogEvent {
+                self.events.push(recordable::LogEvent {
                     pc: elr,
                     register_state: args.to_vec(),
                     tid,
@@ -847,7 +870,7 @@ impl Warpspeed {
                         syscall_number: num,
                         registers: Some(registers_to_proto(&registers)),
                     })),
-                });
+                })?;
                 self.state.event_idx += 1;
                 return Ok(());
             }
@@ -906,7 +929,7 @@ impl Warpspeed {
         ]);
         side_effects.external = self.is_external(num, &args) || ended;
 
-        self.trace.events.push(recordable::LogEvent {
+        self.events.push(recordable::LogEvent {
             pc: elr,
             register_state: args.to_vec(),
             tid,
@@ -918,7 +941,7 @@ impl Warpspeed {
                     descheduled: false,
                 },
             )),
-        });
+        })?;
         self.update_fd_table(num, &args, returned.x0, returned.flags)?;
         self.state.event_idx += 1;
         debug!(
@@ -945,7 +968,7 @@ impl Warpspeed {
             ..Default::default()
         };
         self.record_guest_memory_changes(t, &mut side_effects)?;
-        self.trace.events.push(recordable::LogEvent {
+        self.events.push(recordable::LogEvent {
             pc,
             register_state: args.to_vec(),
             tid,
@@ -957,7 +980,7 @@ impl Warpspeed {
                     descheduled: true,
                 },
             )),
-        });
+        })?;
         self.state.pending.insert(
             tid,
             PendingSyscall {
@@ -981,7 +1004,7 @@ impl Warpspeed {
             }
             None => vec![],
         };
-        self.trace.events.push(recordable::LogEvent {
+        self.events.push(recordable::LogEvent {
             pc: registers.pc,
             register_state: vec![],
             tid,
@@ -997,7 +1020,7 @@ impl Warpspeed {
                     )),
                 },
             )),
-        });
+        })?;
         self.state.event_idx += 1;
         Ok(())
     }
@@ -1015,7 +1038,7 @@ impl Warpspeed {
             .context("a preempted thread that had exited")?;
         let mut side_effects = recordable::SideEffects::default();
         self.record_guest_memory_changes(t, &mut side_effects)?;
-        self.trace.events.push(recordable::LogEvent {
+        self.events.push(recordable::LogEvent {
             pc: preemption.registers.pc,
             register_state: vec![],
             tid,
@@ -1026,7 +1049,7 @@ impl Warpspeed {
                     side_effects: Some(side_effects),
                 },
             )),
-        });
+        })?;
         self.state.event_idx += 1;
         self.record_switch_in(t, tid, preemption.switch)?;
         self.state.last_event_instructions = t.guest_instructions();
@@ -1064,7 +1087,6 @@ impl Warpspeed {
     /// Replays the switch to another thread that the next event records.
     fn replay_switch_in(&mut self, t: &mut ThreadCx) -> Result<()> {
         let event = self
-            .trace
             .events
             .get(self.state.event_idx)
             .with_context(|| format!("replay {}: trace ended mid thread switch", self.state.event_idx))?;
@@ -1101,7 +1123,7 @@ impl Warpspeed {
     /// a signal sent to it: how many guest instructions after the previous event (as counted when
     /// recording), and where.
     pub fn next_preemption(&self) -> Option<(u64, Registers)> {
-        let event = self.trace.events.get(self.state.event_idx)?;
+        let event = self.events.get(self.state.event_idx)?;
         let (instructions, registers) = match &event.event {
             Some(recordable::log_event::Event::Preemption(preemption)) => {
                 (preemption.instructions, preemption.registers.as_ref()?)
@@ -1118,7 +1140,12 @@ impl Warpspeed {
     /// Replays the next event, a preemption or a signal, once the guest is where it was
     /// interrupted: the switch to the next thread, or the signal's delivery.
     pub fn apply_preemption(&mut self, t: &mut ThreadCx) -> Result<()> {
-        let event = self.trace.events[self.state.event_idx].clone();
+        let event = LogEvent::clone(
+            &*self
+                .events
+                .get(self.state.event_idx)
+                .with_context(|| format!("replay {}: past the end", self.state.event_idx))?,
+        );
         if let Some(recordable::log_event::Event::Signal(signal)) = &event.event {
             self.apply_signal(t, signal)?;
             return self.apply_signals_here(t);
@@ -1152,7 +1179,7 @@ impl Warpspeed {
             delivery.cause,
             t.thread()
         );
-        self.trace.events.push(recordable::LogEvent {
+        self.events.push(recordable::LogEvent {
             pc: delivery.interrupted.pc,
             register_state: vec![],
             tid: t.thread(),
@@ -1167,7 +1194,7 @@ impl Warpspeed {
                 }],
                 fault: delivery.cause == SignalCause::Fault,
             })),
-        });
+        })?;
         self.state.event_idx += 1;
         self.state.last_event_instructions = t.guest_instructions();
         Ok(())
@@ -1175,7 +1202,7 @@ impl Warpspeed {
 
     /// The next event, if it's a signal delivered to the current thread.
     fn next_signal(&self) -> Option<recordable::Signal> {
-        let event = self.trace.events.get(self.state.event_idx)?;
+        let event = self.events.get(self.state.event_idx)?;
         let Some(recordable::log_event::Event::Signal(signal)) = &event.event else {
             return None;
         };
@@ -1306,7 +1333,7 @@ impl Warpspeed {
         );
         let tid = self.state.current_tid;
         self.event_writes.clear();
-        let Some(event) = self.trace.events.get(self.state.event_idx) else {
+        let Some(event) = self.events.get(self.state.event_idx) else {
             anyhow::bail!("replay {}: past the end of the recording", self.state.event_idx);
         };
         anyhow::ensure!(
@@ -1315,7 +1342,7 @@ impl Warpspeed {
              thread {tid})",
             self.state.event_idx,
             event.pc,
-            describe_event(event),
+            describe_event(&event),
             event.tid,
             elr,
             call.name().unwrap_or("<unknown>"),

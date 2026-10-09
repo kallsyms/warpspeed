@@ -8,6 +8,7 @@ mod replay;
 mod replayer;
 mod warpspeed;
 mod shared_files;
+mod trace_file;
 
 fn main() -> Result<()> {
     // Record and replay need the same host (and so guest) address space layout.

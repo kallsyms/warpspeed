@@ -4,12 +4,12 @@ use appbox::guest::{
     Decision, ExecRequest, ForkChild, Guest, GuestEnd, GuestFault, Hooks, Outcome, Preemption,
     Program, Resume, SignalDelivery, Syscall, ThreadCx,
 };
-use std::fs::File;
-use std::io::Write;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::cli;
 use crate::recordable;
+use crate::trace_file::{EventWriter, Events};
 use crate::warpspeed::{self, Warpspeed};
 
 use recordable::{trace::Target, Trace};
@@ -86,12 +86,15 @@ pub fn record(args: &cli::RecordArgs) -> Result<()> {
         environment: env.clone(),
     };
 
-    let warpspeed = Arc::new(Mutex::new(Warpspeed::new(Trace {
-        target: Some(target),
-        events: vec![],
-        shared_files: vec![],
-        malloc_entropy: vec![],
-    })?));
+    // Events go to the file as they're recorded, the rest of the trace once it ends.
+    let events = EventWriter::create(Path::new(&args.trace_filename))?;
+    let warpspeed = Arc::new(Mutex::new(Warpspeed::new(
+        Trace {
+            target: Some(target),
+            ..Default::default()
+        },
+        Events::Writing(events),
+    )?));
 
     let mut guest = Guest::builder(Program::new(&args.executable, argv, env))
         .count_instructions()
@@ -115,9 +118,12 @@ pub fn record(args: &cli::RecordArgs) -> Result<()> {
         end.end_process();
     }
 
-    let mut output = File::create(&args.trace_filename)?;
-    let warpspeed = warpspeed.lock().unwrap();
-    output.write_all(prost::Message::encode_to_vec(&warpspeed.trace).as_slice())?;
+    let mut warpspeed = warpspeed.lock().unwrap();
+    let trace = warpspeed.trace.clone();
+    let Events::Writing(events) = &mut warpspeed.events else {
+        unreachable!("recording");
+    };
+    events.finish(&trace)?;
 
     if let GuestEnd::Crashed { reason, .. } = end {
         anyhow::bail!("guest crashed: {reason}");

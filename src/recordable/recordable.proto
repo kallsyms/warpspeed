@@ -32,6 +32,14 @@ message Trace {
   // The guest's `malloc_entropy` (two words), which places its heap and seeds its malloc's
   // randomization; replay gives it the same. Empty if appbox didn't place it.
   repeated uint64 malloc_entropy = 4;
+
+  // Where the events' host mappings (see `SideEffects.host_mappings`) are, which replay holds
+  // free from the start.
+  message Range {
+    uint64 address = 1;
+    uint64 size = 2;
+  }
+  repeated Range host_mapping_ranges = 5;
 }
 
 // The current thread's time slice ran out at an instruction that isn't a syscall. The next event

@@ -1,12 +1,20 @@
 //! Traces on disk, written as they're recorded and read as they're replayed, rather than held in
 //! memory whole (a GUI app's can be gigabytes).
 //!
-//! The file is [`MAGIC`], then each event as a little-endian `u32` length and the encoded
-//! `LogEvent`, then the rest of the trace (a `Trace` without its events, e.g. the files the guest
-//! shared, which recording only knows at the end), its length as a little-endian `u64`, and
+//! The file is [`MAGIC`], then records, each a little-endian `u32` length and that much: an
+//! encoded `LogEvent`, or, with [`PAGE_RECORD`] set in the length, a page of memory contents.
+//! Then the rest of the trace (a `Trace` without its events, e.g. the files the guest shared,
+//! which recording only knows at the end), its length as a little-endian `u64`, and
 //! [`END_MAGIC`].
+//!
+//! Large memory contents (a write, or a host mapping's) are stored a page at a time, each distinct
+//! page once, and refer to their pages by number (the order they're in the file), rather than
+//! repeated: a GUI app can be given the same many megabytes again and again (e.g. LaunchServices'
+//! database, copied every time it's refreshed). Reading puts them back together.
 
+use std::collections::HashMap;
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
@@ -16,10 +24,17 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use prost::Message;
 
-use crate::recordable::{LogEvent, Trace};
+use crate::recordable::{log_event, scheduling, LogEvent, SideEffects, Trace};
 
-const MAGIC: &[u8; 8] = b"WSTRACE\x02";
-const END_MAGIC: &[u8; 8] = b"WSTREND\x02";
+const MAGIC: &[u8; 8] = b"WSTRACE\x03";
+const END_MAGIC: &[u8; 8] = b"WSTREND\x03";
+/// The format before pages, which is this one without them, so still read.
+const MAGICS_WITHOUT_PAGES: (&[u8; 8], &[u8; 8]) = (b"WSTRACE\x02", b"WSTREND\x02");
+
+/// Set in a record's length if it's a page.
+const PAGE_RECORD: u32 = 1 << 31;
+/// How much of memory contents a page has (but the last of them, which has the rest).
+const PAGE_SIZE: usize = 0x4000;
 
 /// How many decoded events reading keeps, as replay looks at the next one several times.
 const DECODED_KEPT: usize = 4;
@@ -61,6 +76,8 @@ pub struct EventWriter {
     /// Taken by [`Self::finish`].
     out: Option<BufWriter<File>>,
     len: usize,
+    /// The pages written, by their contents' hash (see [`page_hash`]).
+    pages: HashMap<(u64, u64), u64>,
     /// The process writing: a fork's child, which shares the file, mustn't.
     pid: u32,
 }
@@ -76,6 +93,7 @@ impl EventWriter {
         Ok(Self {
             out: Some(out),
             len: 0,
+            pages: HashMap::new(),
             pid: std::process::id(),
         })
     }
@@ -89,12 +107,50 @@ impl EventWriter {
     }
 
     fn push(&mut self, event: &LogEvent) -> Result<()> {
+        let mut event = event.clone();
+        for_each_contents(&mut event, &mut |address, contents, pages| {
+            self.store_pages(address, contents, pages)
+        })?;
         let encoded = event.encode_to_vec();
-        let len = u32::try_from(encoded.len()).context("an event over 4 GiB")?;
+        let len = u32::try_from(encoded.len())
+            .ok()
+            .filter(|&len| len & PAGE_RECORD == 0)
+            .context("an event over 2 GiB")?;
         let out = self.out()?;
         out.write_all(&len.to_le_bytes())?;
         out.write_all(&encoded)?;
         self.len += 1;
+        Ok(())
+    }
+
+    /// Moves `contents` (of memory at `address`) to pages, if it's large enough to: its pages'
+    /// numbers go in `pages`, any not written before to the file. Pages are split where memory's
+    /// are, so that the same contents in the same place in a page split the same way.
+    fn store_pages(
+        &mut self,
+        address: u64,
+        contents: &mut Vec<u8>,
+        pages: &mut Vec<u64>,
+    ) -> Result<()> {
+        if contents.len() < PAGE_SIZE {
+            return Ok(());
+        }
+        let first = (PAGE_SIZE - (address as usize % PAGE_SIZE)) % PAGE_SIZE;
+        let (head, rest) = contents.split_at(first.min(contents.len()));
+        for page in std::iter::once(head)
+            .filter(|head| !head.is_empty())
+            .chain(rest.chunks(PAGE_SIZE))
+        {
+            let next = self.pages.len() as u64;
+            let number = *self.pages.entry(page_hash(page)).or_insert(next);
+            if number == next {
+                let out = self.out()?;
+                out.write_all(&(page.len() as u32 | PAGE_RECORD).to_le_bytes())?;
+                out.write_all(page)?;
+            }
+            pages.push(number);
+        }
+        *contents = Vec::new();
         Ok(())
     }
 
@@ -126,6 +182,8 @@ pub struct EventReader {
     map_len: usize,
     /// Where each event's encoding is in the file, and how long it is.
     offsets: Vec<(usize, usize)>,
+    /// Where each page is in the file, and how long it is.
+    pages: Vec<(usize, usize)>,
     decoded: Mutex<Vec<(usize, Arc<LogEvent>)>>,
 }
 
@@ -158,6 +216,7 @@ impl EventReader {
             map,
             map_len,
             offsets: Vec::new(),
+            pages: Vec::new(),
             decoded: Mutex::new(Vec::new()),
         };
         let trace = reader.index().with_context(|| format!("reading {}", path.display()))?;
@@ -172,28 +231,39 @@ impl EventReader {
     /// Finds where the events are, and decodes the rest of the trace.
     fn index(&mut self) -> Result<Trace> {
         let bytes = self.bytes();
-        anyhow::ensure!(bytes.starts_with(MAGIC), "not a trace (or one in an older format)");
-        anyhow::ensure!(bytes.ends_with(END_MAGIC), "the trace is unfinished");
+        let (magic, end_magic) = if bytes.starts_with(MAGICS_WITHOUT_PAGES.0) {
+            MAGICS_WITHOUT_PAGES
+        } else {
+            (MAGIC, END_MAGIC)
+        };
+        anyhow::ensure!(bytes.starts_with(magic), "not a trace (or one in an older format)");
+        anyhow::ensure!(bytes.ends_with(end_magic), "the trace is unfinished");
         let end = bytes.len() - END_MAGIC.len();
         let footer_len = u64::from_le_bytes(bytes[end - 8..end].try_into()?) as usize;
         let footer_start = (end - 8)
             .checked_sub(footer_len)
             .context("the trace's end is corrupt")?;
         let trace = Trace::decode(&bytes[footer_start..end - 8])?;
-        let mut offsets = Vec::new();
+        let (mut offsets, mut pages) = (Vec::new(), Vec::new());
         let mut at = MAGIC.len();
         while at < footer_start {
-            let len = u32::from_le_bytes(
+            let header = u32::from_le_bytes(
                 bytes
                     .get(at..at + 4)
-                    .context("an event's length is cut off")?
+                    .context("a record's length is cut off")?
                     .try_into()?,
-            ) as usize;
-            anyhow::ensure!(at + 4 + len <= footer_start, "an event is cut off");
-            offsets.push((at + 4, len));
+            );
+            let len = (header & !PAGE_RECORD) as usize;
+            anyhow::ensure!(at + 4 + len <= footer_start, "a record is cut off");
+            if header & PAGE_RECORD != 0 {
+                pages.push((at + 4, len));
+            } else {
+                offsets.push((at + 4, len));
+            }
             at += 4 + len;
         }
         self.offsets = offsets;
+        self.pages = pages;
         Ok(trace)
     }
 
@@ -207,13 +277,90 @@ impl EventReader {
         if let Some((_, event)) = decoded.iter().find(|(i, _)| *i == index) {
             return Some(event.clone());
         }
-        let event = Arc::new(LogEvent::decode(&self.bytes()[offset..offset + len]).ok()?);
+        let mut event = LogEvent::decode(&self.bytes()[offset..offset + len]).ok()?;
+        for_each_contents(&mut event, &mut |_, contents, pages| self.load_pages(contents, pages))
+            .ok()?;
+        let event = Arc::new(event);
         if decoded.len() == DECODED_KEPT {
             decoded.remove(0);
         }
         decoded.push((index, event.clone()));
         Some(event)
     }
+}
+
+impl EventReader {
+    /// Puts contents stored as `pages` back in `contents`.
+    fn load_pages(&self, contents: &mut Vec<u8>, pages: &mut Vec<u64>) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let mut whole = Vec::with_capacity(pages.len() * PAGE_SIZE);
+        for &number in pages.iter() {
+            let &(offset, len) = self
+                .pages
+                .get(number as usize)
+                .with_context(|| format!("no page {number}"))?;
+            whole.extend_from_slice(&self.bytes()[offset..offset + len]);
+        }
+        *contents = whole;
+        pages.clear();
+        Ok(())
+    }
+}
+
+/// A page's contents' hash, for telling pages apart: two 64-bit SipHashes, so that two different
+/// pages getting the same is out of the question.
+fn page_hash(page: &[u8]) -> (u64, u64) {
+    let mut first = std::collections::hash_map::DefaultHasher::new();
+    page.hash(&mut first);
+    let mut second = std::collections::hash_map::DefaultHasher::new();
+    0x9e37_79b9_7f4a_7c15u64.hash(&mut second);
+    page.hash(&mut second);
+    (first.finish(), second.finish())
+}
+
+/// What [`for_each_contents`] calls: with memory contents' address, the contents, and its pages.
+type ContentsFn<'a> = dyn FnMut(u64, &mut Vec<u8>, &mut Vec<u64>) -> Result<()> + 'a;
+
+/// Calls `f` with each memory contents in `event` (written, or a host mapping's).
+fn for_each_contents(event: &mut LogEvent, f: &mut ContentsFn) -> Result<()> {
+    fn side_effects(side_effects: &mut SideEffects, f: &mut ContentsFn) -> Result<()> {
+        for memory in &mut side_effects.memory {
+            f(memory.address, &mut memory.value, &mut memory.pages)?;
+        }
+        for mapping in &mut side_effects.host_mappings {
+            f(mapping.address, &mut mapping.contents, &mut mapping.pages)?;
+        }
+        Ok(())
+    }
+    match &mut event.event {
+        Some(log_event::Event::Syscall(syscall)) => {
+            if let Some(effects) = &mut syscall.side_effects {
+                side_effects(effects, f)?;
+            }
+        }
+        Some(log_event::Event::Preemption(preemption)) => {
+            if let Some(effects) = &mut preemption.side_effects {
+                side_effects(effects, f)?;
+            }
+        }
+        Some(log_event::Event::Signal(signal)) => {
+            for memory in &mut signal.memory {
+                f(memory.address, &mut memory.value, &mut memory.pages)?;
+            }
+        }
+        Some(log_event::Event::Scheduling(scheduling::Scheduling {
+            event: Some(scheduling::scheduling::Event::Switch(switch)),
+            ..
+        })) => {
+            for memory in &mut switch.memory {
+                f(memory.address, &mut memory.value, &mut memory.pages)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 impl Drop for EventReader {

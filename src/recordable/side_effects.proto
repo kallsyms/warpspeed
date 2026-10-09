@@ -18,6 +18,8 @@ message SideEffects {
     uint64 address = 1;
     // The value that the address was changed to.
     bytes value = 2;
+    // In a trace file, a large value is stored as these pages (see `trace_file`), instead.
+    repeated uint64 pages = 3;
   }
   repeated Memory memory = 2;
 
@@ -41,6 +43,8 @@ message SideEffects {
   message HostMapping {
     uint64 address = 1;
     bytes contents = 2;
+    // In a trace file, large contents are stored as these pages (see `trace_file`), instead.
+    repeated uint64 pages = 3;
   }
   repeated HostMapping host_mappings = 5;
 

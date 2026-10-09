@@ -11,11 +11,11 @@ use appbox::guest::{
 use appbox::syscalls;
 
 use crate::recordable;
-use crate::recordable::LogEvent;
-use crate::trace_file::Events;
 use crate::recordable::scheduling;
 use crate::recordable::side_effects;
+use crate::recordable::LogEvent;
 use crate::shared_files::{self, FdState, ShadowFile};
+use crate::trace_file::Events;
 
 fn diff_memory(page_addr: u64, old: &[u8], new: &[u8]) -> Vec<side_effects::Memory> {
     let mut side_effects = vec![];
@@ -36,6 +36,7 @@ fn diff_memory(page_addr: u64, old: &[u8], new: &[u8]) -> Vec<side_effects::Memo
             side_effects.push(side_effects::Memory {
                 address: page_addr + s as u64,
                 value: new[start.unwrap()..i].to_vec(),
+                pages: Vec::new(),
             });
             start = None;
         }
@@ -45,6 +46,7 @@ fn diff_memory(page_addr: u64, old: &[u8], new: &[u8]) -> Vec<side_effects::Memo
         side_effects.push(side_effects::Memory {
             address: page_addr + s as u64,
             value: new[s..].to_vec(),
+            pages: Vec::new(),
         });
     }
 
@@ -133,7 +135,36 @@ fn diff_pages(vma: &Memory, before: PageSnapshot) -> Result<Vec<side_effects::Me
         vma.read(page_addr, &mut new_contents)?;
         changes.extend(diff_memory(page_addr, &old_contents, &new_contents));
     }
-    Ok(changes)
+    merge_nearby(vma, changes)
+}
+
+/// The most unchanged bytes between two changes that [`merge_nearby`] takes along, to make them
+/// one.
+const MERGE_GAP: u64 = 256;
+
+/// `changes` with those close together made one (taking along the unchanged memory between them,
+/// as it is now): rather than, e.g., a run for each stretch of nonzero bytes a large copy wrote,
+/// the copy whole, which a trace can store as pages (see `trace_file`), each distinct one once.
+fn merge_nearby(
+    vma: &Memory,
+    mut changes: Vec<side_effects::Memory>,
+) -> Result<Vec<side_effects::Memory>> {
+    changes.sort_by_key(|change| change.address);
+    let mut merged: Vec<side_effects::Memory> = Vec::with_capacity(changes.len());
+    for change in changes {
+        if let Some(last) = merged.last_mut() {
+            let end = last.address + last.value.len() as u64;
+            if change.address >= end && change.address - end <= MERGE_GAP {
+                let mut gap = vec![0; (change.address - end) as usize];
+                vma.read(end, &mut gap)?;
+                last.value.extend_from_slice(&gap);
+                last.value.extend_from_slice(&change.value);
+                continue;
+            }
+        }
+        merged.push(change);
+    }
+    Ok(merged)
 }
 
 fn registers_to_proto(regs: &Registers) -> scheduling::Registers {
@@ -204,6 +235,7 @@ mod tests {
             vec![side_effects::Memory {
                 address: page + 2,
                 value: vec![9, 8, 7],
+                pages: Vec::new(),
             }]
         );
     }
@@ -220,10 +252,12 @@ mod tests {
                 side_effects::Memory {
                     address: page + 1,
                     value: vec![9, 8],
+                    pages: Vec::new(),
                 },
                 side_effects::Memory {
                     address: page + 5,
                     value: vec![0],
+                    pages: Vec::new(),
                 },
             ]
         );
@@ -241,10 +275,12 @@ mod tests {
                 side_effects::Memory {
                     address: page,
                     value: vec![7],
+                    pages: Vec::new(),
                 },
                 side_effects::Memory {
                     address: page + 4,
                     value: vec![9],
+                    pages: Vec::new(),
                 },
             ]
         );
@@ -684,7 +720,7 @@ impl Warpspeed {
         for (address, len) in changes.writes {
             let mut value = vec![0; len as usize];
             t.memory().read(address, &mut value)?;
-            side_effects.memory.push(side_effects::Memory { address, value });
+            side_effects.memory.push(side_effects::Memory { address, value, pages: Vec::new() });
         }
         for (address, size) in changes.deallocations {
             side_effects
@@ -703,7 +739,7 @@ impl Warpspeed {
             );
             side_effects
                 .host_mappings
-                .push(side_effects::HostMapping { address, contents });
+                .push(side_effects::HostMapping { address, contents, pages: Vec::new() });
         }
         Ok(())
     }
@@ -891,6 +927,7 @@ impl Warpspeed {
                 side_effects.memory.push(recordable::side_effects::Memory {
                     address: buf,
                     value: data,
+                    pages: Vec::new(),
                 });
             }
             _ => side_effects.memory.extend(diff_pages(&t.memory(), before_pages)?),
@@ -1191,6 +1228,7 @@ impl Warpspeed {
                 memory: vec![side_effects::Memory {
                     address: registers.sp,
                     value: frame,
+                    pages: Vec::new(),
                 }],
                 fault: delivery.cause == SignalCause::Fault,
             })),
@@ -1602,5 +1640,6 @@ fn private_file_mapping_contents(
     Ok(Some(recordable::side_effects::Memory {
         address: returned.x0,
         value,
+        pages: Vec::new(),
     }))
 }

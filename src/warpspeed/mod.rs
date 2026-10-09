@@ -1337,7 +1337,7 @@ impl Warpspeed {
         let mut vma = t.memory();
         for mem in memory {
             trace!("Writing to 0x{:x}", mem.address);
-            vma.write(mem.address, &mem.value)?;
+            write_changes(&mut vma, mem.address, &mem.value)?;
             self.event_writes.push((mem.address, mem.value.len()));
         }
         Ok(())
@@ -1605,6 +1605,27 @@ impl Warpspeed {
         }
         Ok(replayed)
     }
+}
+
+/// Writes `value` to guest memory at `address`, but for the pages of it already there: a write
+/// that changes nothing still costs checkpoints a copy of the page (and recordings repeat large
+/// contents, e.g. LaunchServices' database every time it's refreshed).
+fn write_changes(vma: &mut Memory, address: u64, value: &[u8]) -> Result<()> {
+    const CHUNK: usize = 0x4000;
+    let mut current = vec![0; CHUNK.min(value.len())];
+    let mut offset = 0;
+    while offset < value.len() {
+        // Chunks of pages, so that each is saved for checkpoints whole or not at all.
+        let at = address + offset as u64;
+        let len = (CHUNK - (at as usize % CHUNK)).min(value.len() - offset);
+        let wanted = &value[offset..offset + len];
+        let current = &mut current[..len];
+        if vma.read(at, current).is_err() || current != wanted {
+            vma.write(at, wanted)?;
+        }
+        offset += len;
+    }
+    Ok(())
 }
 
 /// Whether descriptor `fd`'s file is on a read-only volume (as the system's is), so it's the same

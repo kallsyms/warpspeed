@@ -277,7 +277,7 @@ impl Replayer {
         Ok(Position {
             event: self.event(),
             instructions: t.guest_instructions() - self.warpspeed.last_event_instructions(),
-            stack_digest: t.memory().stack_digest(registers.sp),
+            stack_digest: t.memory().stack_digest(registers.sp, registers.x[29]),
             registers,
         })
     }
@@ -424,7 +424,7 @@ impl Replayer {
     /// Trailing a reverse-step's target: whether to step on, having noted where the guest is.
     fn trail(&mut self, t: &mut ThreadCx) -> Result<bool> {
         let registers = t.registers()?;
-        let stack_digest = t.memory().stack_digest(registers.sp);
+        let stack_digest = t.memory().stack_digest(registers.sp, registers.x[29]);
         let Goal::Trail {
             target, previous, ..
         } = &mut self.goal

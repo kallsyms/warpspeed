@@ -1091,7 +1091,7 @@ impl Warpspeed {
                     side_effects: Some(side_effects),
                     stack_digest: t
                         .memory()
-                        .stack_digest(preemption.registers.sp)
+                        .stack_digest(preemption.registers.sp, preemption.registers.x[29])
                         .unwrap_or(0),
                 },
             )),
@@ -1248,7 +1248,7 @@ impl Warpspeed {
                 // Above where delivering it put the frame.
                 stack_digest: t
                     .memory()
-                    .stack_digest(delivery.interrupted.sp)
+                    .stack_digest(delivery.interrupted.sp, delivery.interrupted.x[29])
                     .unwrap_or(0),
             })),
         })?;

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use appbox::applevisor as av;
 use appbox::guest::{
-    forward_syscall, Decision, GuestEnd, GuestFault, Memory, Outcome, Preemption, Registers,
+    Decision, GuestEnd, GuestFault, Memory, Outcome, Preemption, Registers,
     Returned, SignalCause, SignalDelivery, Syscall, ThreadCx, ThreadId, ThreadSwitch,
     ThreadingModel, SIGNAL_FRAME_SIZE,
 };
@@ -1112,9 +1112,10 @@ impl Warpspeed {
     ) -> Result<()> {
         let side_effects = syscall.side_effects.as_ref().unwrap();
         if side_effects.external && !self.already_written(num, args) {
-            // Only plain forwarded syscalls can block, so there's nothing for appbox to do.
+            // Only plain forwarded syscalls can block, so there's nothing for appbox to do but
+            // keep track of the descriptors it opens or closes.
             self.prepare_replay_external_syscall(num, args, syscall)?;
-            forward_syscall(num, args);
+            t.forward_syscall(num, args);
         }
         self.replay_allocations(t, side_effects)?;
         self.apply_memory(t, &side_effects.memory)?;
@@ -1478,7 +1479,7 @@ impl Warpspeed {
     /// gets the lowest free descriptor, or `close`) to get the recording's.
     fn stand_in_for_descriptors(
         &mut self,
-        t: &ThreadCx,
+        t: &mut ThreadCx,
         num: u64,
         args: &[u64; 16],
         returned: &Returned,
@@ -1511,7 +1512,7 @@ impl Warpspeed {
             syscalls::SYS_guarded_close_np => {
                 let fd = args[0] as i32;
                 debug!("{}: closing the stand-in for descriptor {fd}", self.state.event_idx);
-                let _ = nix::unistd::close(fd);
+                let _ = t.close_descriptor(fd);
                 return Ok(());
             }
             _ => return Ok(()),
@@ -1532,6 +1533,8 @@ impl Warpspeed {
                 nix::unistd::dup2(null, fd)?;
                 nix::unistd::close(null)?;
             }
+            // The guest's own, for e.g. checkpoints to undo, and close-on-exec.
+            t.adopt_descriptors(&[fd]);
         }
         Ok(())
     }
